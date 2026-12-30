@@ -1,0 +1,287 @@
+# name: test/sql/sefr.test
+# description: Training and using SEFR models in SQL
+# group: [sefr]
+
+statement error
+SELECT sefr_predict(NULL::BLOB, [1.0]);
+----
+Catalog Error: Scalar Function with name sefr_predict does not exist!
+
+require sefr
+
+# One thread reads the files in order, so the models below have known bytes.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE iris AS
+SELECT column0::BIGINT AS label, [column1, column2, column3, column4]::DOUBLE[] AS x
+FROM read_csv('test/data/iris.csv', header = false);
+
+statement ok
+CREATE TABLE wine AS
+SELECT column00::BIGINT AS label, list_value(*COLUMNS(* EXCLUDE (column00)))::DOUBLE[] AS x
+FROM read_csv('test/data/wine.csv', header = false);
+
+statement ok
+CREATE TABLE cancer AS
+SELECT column00::BIGINT AS label, list_value(*COLUMNS(* EXCLUDE (column00)))::DOUBLE[] AS x
+FROM read_csv('test/data/cancer.csv', header = false);
+
+statement ok
+CREATE TABLE models AS
+SELECT 'iris' AS data, (SELECT sefr_fit(label, x) FROM iris) AS plain
+UNION ALL SELECT 'wine', (SELECT sefr_fit(label, x) FROM wine)
+UNION ALL SELECT 'cancer', (SELECT sefr_fit(label, x) FROM cancer);
+
+# The bytes sefr-c and the CircuitPython library save for the same rows.
+query I
+SELECT hex(plain) FROM models WHERE data = 'iris';
+----
+534546520101040003003200000032000000320000009A998940000000400000803FCDCCCC3DCDCCFC40CDCC8C40CDCCDC4000002040CD4C7A4366662B4333339242CDCC44416666944300800A43000055439A99844233B3A44333B31443CDCC8A439999CA4206E805BEB048CE3D47D808BE8728B1BEA3EA493C5099BABD344BB53C9D5A0F3D79B5B73D25D2CDBC1CA8913D648D4A3E3E4A7B3F29A8753D82E090BF107E
+
+query II
+SELECT data, octet_length(plain) FROM models ORDER BY data;
+----
+cancer	748
+iris	164
+wine	452
+
+statement ok
+CREATE TABLE refined AS
+SELECT 'iris' AS data, (SELECT sefr_refine((SELECT plain FROM models WHERE data = 'iris'), label, x) FROM iris) AS model
+UNION ALL SELECT 'wine', (SELECT sefr_refine((SELECT plain FROM models WHERE data = 'wine'), label, x) FROM wine)
+UNION ALL SELECT 'cancer', (SELECT sefr_refine((SELECT plain FROM models WHERE data = 'cancer'), label, x) FROM cancer);
+
+# Right answers on the training rows, plain and refined, as sefr-c gets them.
+query III
+SELECT 'iris',
+       count(*) FILTER (WHERE sefr_predict((SELECT plain FROM models WHERE data = 'iris'), x) = label),
+       count(*) FILTER (WHERE sefr_predict((SELECT model FROM refined WHERE data = 'iris'), x) = label)
+FROM iris
+UNION ALL
+SELECT 'wine',
+       count(*) FILTER (WHERE sefr_predict((SELECT plain FROM models WHERE data = 'wine'), x) = label),
+       count(*) FILTER (WHERE sefr_predict((SELECT model FROM refined WHERE data = 'wine'), x) = label)
+FROM wine
+UNION ALL
+SELECT 'cancer',
+       count(*) FILTER (WHERE sefr_predict((SELECT plain FROM models WHERE data = 'cancer'), x) = label),
+       count(*) FILTER (WHERE sefr_predict((SELECT model FROM refined WHERE data = 'cancer'), x) = label)
+FROM cancer;
+----
+iris	135	147
+wine	173	173
+cancer	520	527
+
+# A refined model saves in the same format and size.
+query I
+SELECT octet_length(model) FROM refined WHERE data = 'iris';
+----
+164
+
+# BOOLEAN labels are the classes 0 (false) and 1 (true).
+query II
+SELECT sefr_fit(label = 1, x) = sefr_fit(label, x),
+       sefr_refine((SELECT plain FROM models WHERE data = 'cancer'), label = 1, x)
+         = sefr_refine((SELECT plain FROM models WHERE data = 'cancer'), label, x)
+FROM cancer;
+----
+true	true
+
+# sefr_scores gives one score per class, and the highest is the prediction.
+query II
+SELECT count(*) FILTER (WHERE len(s) = 3),
+       count(*) FILTER (WHERE list_position(s, list_max(s)) - 1 = p)
+FROM (
+    SELECT sefr_scores(plain, x) AS s, sefr_predict(plain, x) AS p
+    FROM iris, models WHERE data = 'iris'
+);
+----
+150	150
+
+query I
+SELECT [round(s, 4) FOR s IN sefr_scores(plain, [5.1, 3.5, 1.4, 0.2])] FROM models WHERE data = 'iris';
+----
+[0.4109, -0.1581, -0.6232]
+
+# One model per group; a group with one class has no model.
+query II
+SELECT label < 2 AS first_two, octet_length(sefr_fit(label, x))
+FROM iris GROUP BY ALL ORDER BY ALL;
+----
+false	NULL
+true	124
+
+# Rows with NULLs are skipped, and no rows give no model.
+query I
+SELECT sefr_fit(label, x) = (SELECT plain FROM models WHERE data = 'iris')
+FROM (
+    SELECT * FROM iris
+    UNION ALL SELECT NULL, [1.0, 2.0, 3.0, 4.0]
+    UNION ALL SELECT 1, NULL
+    UNION ALL SELECT 2, [1.0, NULL, 3.0, 4.0]
+);
+----
+true
+
+query I
+SELECT sefr_fit(label, x) IS NULL FROM iris WHERE label > 5;
+----
+true
+
+query IIII
+SELECT sefr_predict(NULL, [1.0, 2.0, 3.0, 4.0]),
+       sefr_predict(plain, NULL),
+       sefr_predict(plain, [1.0, NULL, 3.0, 4.0]),
+       sefr_scores(plain, NULL)
+FROM models WHERE data = 'iris';
+----
+NULL	NULL	NULL	NULL
+
+# Two models of the halves combine into the model of the whole.
+query I
+SELECT count(*)
+FROM iris, models, (
+    SELECT sefr_combine(sefr_fit(label, x) FILTER (WHERE rowid % 2 = 0),
+                        sefr_fit(label, x) FILTER (WHERE rowid % 2 = 1)) AS joined
+    FROM iris
+)
+WHERE data = 'iris' AND sefr_predict(joined, x) = sefr_predict(plain, x);
+----
+150
+
+query I
+SELECT sefr_combine(NULL, plain) = plain AND sefr_combine(plain, NULL) = plain FROM models WHERE data = 'iris';
+----
+true
+
+# A model of classes 0 and 1 combines with one of classes 0, 1 and 2.
+query I
+SELECT count(*)
+FROM iris, models, (
+    SELECT sefr_combine(sefr_fit(label, x) FILTER (WHERE label < 2 AND rowid % 2 = 0),
+                        sefr_fit(label, x) FILTER (WHERE label = 2 OR rowid % 2 = 1)) AS joined
+    FROM iris
+)
+WHERE data = 'iris' AND sefr_predict(joined, x) = sefr_predict(plain, x);
+----
+150
+
+# Many threads give the model one thread gives.
+statement ok
+CREATE TABLE big AS
+SELECT (i % 3)::BIGINT AS label,
+       [(i % 3) + ((i * 7919) % 1000) / 1000.0, ((i * 104729) % 997) / 997.0 - (i % 3) * 0.3, (i % 11) * 0.1]::DOUBLE[] AS x
+FROM range(300000) t(i);
+
+statement ok
+CREATE TABLE one AS SELECT sefr_fit(label, x) AS plain FROM big;
+
+statement ok
+CREATE TABLE one_refined AS SELECT sefr_refine((SELECT plain FROM one), label, x) AS model FROM big;
+
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE four AS SELECT sefr_fit(label, x) AS plain FROM big;
+
+statement ok
+CREATE TABLE four_refined AS SELECT sefr_refine((SELECT plain FROM four), label, x) AS model FROM big;
+
+query II
+SELECT max(abs(a - b)) < 1e-4, count(*)
+FROM (
+    SELECT unnest(sefr_scores((SELECT plain FROM one), x)) AS a,
+           unnest(sefr_scores((SELECT plain FROM four), x)) AS b
+    FROM big USING SAMPLE 1000 ROWS (reservoir, 1)
+);
+----
+true	3000
+
+query I
+SELECT max(abs(a - b)) < 1e-3
+FROM (
+    SELECT unnest(sefr_scores((SELECT model FROM one_refined), x)) AS a,
+           unnest(sefr_scores((SELECT model FROM four_refined), x)) AS b
+    FROM big USING SAMPLE 1000 ROWS (reservoir, 1)
+);
+----
+true
+
+# As a window function.
+query I
+SELECT count(m)
+FROM (SELECT sefr_fit(label, x) OVER (ORDER BY rowid ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS m FROM iris);
+----
+18
+
+statement ok
+SET threads = 1;
+
+# Errors.
+statement error
+SELECT sefr_fit(256, [1.0]);
+----
+the label must be a class number from 0 to 255
+
+statement error
+SELECT sefr_fit(-1, [1.0]);
+----
+the label must be a class number from 0 to 255
+
+statement error
+SELECT sefr_fit(label, CASE WHEN label = 2 THEN [1.0] ELSE x END) FROM iris;
+----
+every row of a group needs the same number of features
+
+statement error
+SELECT sefr_fit(label, CASE WHEN label = 2 THEN ['nan'::DOUBLE, 1.0, 1.0, 1.0] ELSE x END) FROM iris;
+----
+the features must be finite numbers that fit in a FLOAT
+
+statement error
+SELECT sefr_fit(label, CASE WHEN label = 2 THEN [1e300, 1.0, 1.0, 1.0] ELSE x END) FROM iris;
+----
+the features must be finite numbers that fit in a FLOAT
+
+statement error
+SELECT sefr_fit(1, []::DOUBLE[]);
+----
+the features must be a list of 1 to 65535 numbers
+
+statement error
+SELECT sefr_predict(plain, [1.0, 2.0]) FROM models WHERE data = 'iris';
+----
+the model has 4 features but the row has 2
+
+statement error
+SELECT sefr_predict('\xAA\xBB'::BLOB, [1.0]);
+----
+not a SEFR model
+
+statement error
+SELECT sefr_scores(unhex(left(hex(plain), 200)), [1.0, 2.0, 3.0, 4.0]) FROM models WHERE data = 'iris';
+----
+damaged or cut short
+
+statement error
+SELECT sefr_refine(CASE WHEN label = 0 THEN (SELECT plain FROM models WHERE data = 'iris') ELSE (SELECT sefr_fit(label, x) FROM iris WHERE label > 0) END, label, x) FROM iris;
+----
+every row of a group must use the same model
+
+statement error
+SELECT sefr_refine((SELECT sefr_fit(label, x) FROM iris WHERE label < 2), label, x) FROM iris;
+----
+the model has no class 2
+
+statement error
+SELECT sefr_refine((SELECT sefr_fit(label * 2, x) FROM iris), label, x) FROM iris;
+----
+rows of every class from 0 to its highest
+
+statement error
+SELECT sefr_combine(plain, (SELECT sefr_fit(label, [x[1]]) FROM iris)) FROM models WHERE data = 'iris';
+----
+the models have different numbers of features
